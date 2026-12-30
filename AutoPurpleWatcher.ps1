@@ -123,28 +123,32 @@ public class AutoPurpleCore {
 Add-Type -TypeDefinition $csharp -ReferencedAssemblies System.Drawing
 
 $wsh = New-Object -ComObject WScript.Shell
-$pending = New-Object System.Collections.Concurrent.ConcurrentQueue[string]
+$recentlyHandled = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[string,datetime]'
 
 $watchDirs = @(
     ([Environment]::GetFolderPath('Desktop')),
+    'C:\Users\Public\Desktop',
     "$env:APPDATA\Microsoft\Windows\Start Menu\Programs"
 )
 $watchers = @()
+$idx = 0
 foreach ($d in $watchDirs) {
     if (Test-Path $d) {
         $fsw = New-Object System.IO.FileSystemWatcher
         $fsw.Path = $d
         $fsw.Filter = "*.lnk"
         $fsw.IncludeSubdirectories = ($d -like "*Start Menu*")
+        $fsw.NotifyFilter = [IO.NotifyFilters]::FileName -bor [IO.NotifyFilters]::LastWrite -bor [IO.NotifyFilters]::CreationTime
         $fsw.EnableRaisingEvents = $true
-        Register-ObjectEvent -InputObject $fsw -EventName Created -Action {
-            $pending.Enqueue($Event.SourceEventArgs.FullPath)
-        } | Out-Null
+        foreach ($evName in @('Created', 'Changed', 'Renamed')) {
+            Register-ObjectEvent -InputObject $fsw -EventName $evName -SourceIdentifier "FSW_${evName}_${idx}" | Out-Null
+        }
         $watchers += $fsw
+        $idx++
     }
 }
 
-"AutoPurpleWatcher started at $(Get-Date)" | Out-File $logFile -Append -Encoding utf8
+"AutoPurpleWatcher v2 (instant Created/Changed/Renamed) started at $(Get-Date)" | Out-File $logFile -Append -Encoding utf8
 
 # Re-apply selection color from registry (or default #886CC4) whenever live GetSysColor drifts (e.g. after sleep/unlock!)
 function Ensure-LiveSelectionColor {
@@ -181,36 +185,71 @@ Ensure-LiveSelectionColor
 
 # 100% event-driven (ZERO polling timer wakeups = zero battery impact!):
 # Reacts automatically on wake from sleep, screen unlock, or Windows theme/color reset
-Register-ObjectEvent -InputObject ([Microsoft.Win32.SystemEvents]) -EventName SessionSwitch -Action {
-    Start-Sleep -Milliseconds 800
-    Ensure-LiveSelectionColor
-} | Out-Null
-Register-ObjectEvent -InputObject ([Microsoft.Win32.SystemEvents]) -EventName PowerModeChanged -Action {
-    Start-Sleep -Milliseconds 1200
-    Ensure-LiveSelectionColor
-} | Out-Null
-Register-ObjectEvent -InputObject ([Microsoft.Win32.SystemEvents]) -EventName UserPreferenceChanged -Action {
-    Ensure-LiveSelectionColor
-} | Out-Null
+Register-ObjectEvent -InputObject ([Microsoft.Win32.SystemEvents]) -EventName SessionSwitch -SourceIdentifier 'Sys_SessionSwitch' | Out-Null
+Register-ObjectEvent -InputObject ([Microsoft.Win32.SystemEvents]) -EventName PowerModeChanged -SourceIdentifier 'Sys_PowerMode' | Out-Null
+Register-ObjectEvent -InputObject ([Microsoft.Win32.SystemEvents]) -EventName UserPreferenceChanged -SourceIdentifier 'Sys_UserPref' | Out-Null
+
+function Process-Shortcut([string]$path) {
+    if (-not (Test-Path $path)) { return }
+    $key = $path.ToLowerInvariant()
+    $now = Get-Date
+    $prev = [datetime]::MinValue
+    if ($recentlyHandled.TryGetValue($key, [ref]$prev) -and (($now - $prev).TotalSeconds -lt 4)) { return }
+    try {
+        $sc = $wsh.CreateShortcut($path)
+        if ($sc.IconLocation -like "*LunarIcons*") { return }
+        $safe = ([IO.Path]::GetFileNameWithoutExtension($path) -replace '[^a-zA-Z0-9]', '_').ToLower()
+        $existing = Join-Path $icoDir "${safe}.ico"
+        $hash = [Math]::Abs($key.GetHashCode()).ToString("x8")
+        $icoPath = if (Test-Path $existing) { $existing } else { Join-Path $icoDir "auto_${safe}_${hash}.ico" }
+        $ok = (Test-Path $existing) -or [AutoPurpleCore]::ConvertShortcutIcon($path, $icoPath)
+        if ($ok) {
+            $recentlyHandled[$key] = Get-Date
+            $sc.IconLocation = "$icoPath,0"
+            $sc.Save()
+            [AutoPurpleCore]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+            "Auto-purpled: $path -> $icoPath at $(Get-Date)" | Out-File $logFile -Append -Encoding utf8
+        }
+    } catch {}
+}
+
+# One-time startup sweep: catches any shortcut overwritten by an app updater while watcher wasn't running
+foreach ($d in $watchDirs) {
+    if (Test-Path $d) {
+        Get-ChildItem $d -Filter '*.lnk' -Recurse:($d -like '*Start Menu*') -ErrorAction SilentlyContinue | ForEach-Object {
+            Process-Shortcut $_.FullName
+        }
+    }
+}
 
 while ($true) {
-    Wait-Event -Timeout 3600 | Out-Null
-    $path = $null
-    while ($pending.TryDequeue([ref]$path)) {
-        Start-Sleep -Milliseconds 1500
-        if (-not (Test-Path $path)) { continue }
-        try {
-            $sc = $wsh.CreateShortcut($path)
-            if ($sc.IconLocation -like "*LunarIcons*") { continue }
-            $safe = ([IO.Path]::GetFileNameWithoutExtension($path) -replace '[^a-zA-Z0-9]', '_').ToLower()
-            $hash = [Math]::Abs($path.ToLower().GetHashCode()).ToString("x8")
-            $icoPath = Join-Path $icoDir "auto_${safe}_${hash}.ico"
-            if ([AutoPurpleCore]::ConvertShortcutIcon($path, $icoPath)) {
-                $sc.IconLocation = "$icoPath,0"
-                $sc.Save()
-                [AutoPurpleCore]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
-                "Auto-purpled: $path -> $icoPath at $(Get-Date)" | Out-File $logFile -Append -Encoding utf8
+    $ev = Wait-Event
+    $all = @($ev) + @(Get-Event -ErrorAction SilentlyContinue)
+    $batch = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+    $needColorCheck = $false
+    foreach ($e in $all) {
+        Remove-Event -EventIdentifier $e.EventIdentifier -ErrorAction SilentlyContinue
+        if ($e.SourceIdentifier -like 'FSW_*') {
+            $p = $e.SourceEventArgs.FullPath
+            if ($p -and $p.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase)) { [void]$batch.Add($p) }
+        } elseif ($e.SourceIdentifier -like 'Sys_*') {
+            $needColorCheck = $true
+        }
+    }
+    if ($needColorCheck) {
+        Start-Sleep -Milliseconds 800
+        Ensure-LiveSelectionColor
+    }
+    if ($batch.Count -gt 0) {
+        Start-Sleep -Milliseconds 900
+        # Drain any follow-up burst events from the same updater write
+        foreach ($extra in @(Get-Event -ErrorAction SilentlyContinue)) {
+            Remove-Event -EventIdentifier $extra.EventIdentifier -ErrorAction SilentlyContinue
+            if ($extra.SourceIdentifier -like 'FSW_*') {
+                $p2 = $extra.SourceEventArgs.FullPath
+                if ($p2 -and $p2.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase)) { [void]$batch.Add($p2) }
             }
-        } catch {}
+        }
+        foreach ($p in $batch) { Process-Shortcut $p }
     }
 }
